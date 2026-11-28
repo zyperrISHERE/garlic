@@ -10,13 +10,15 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread::JoinHandle,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub const GROUP: Ipv4Addr = Ipv4Addr::new(224, 0, 2, 60);
 pub const PORT: u16 = 4445;
 /// LanServerPinger sleeps 1500 ms between announcements.
 const INTERVAL: Duration = Duration::from_millis(1500);
+/// Expire LAN games that stop announcing for longer than this.
+const GAME_TTL: Duration = Duration::from_secs(15);
 
 /// LanServerPinger.createPingString.
 pub fn ping_string(motd: &str, port: u16) -> String {
@@ -53,18 +55,25 @@ pub fn parse_address(s: &str) -> Option<String> {
 }
 /// LanServerDetection.LanServerList.addServer: an announcement from `ip`.
 /// A new address joins the list; a known one keeps its first MOTD. True
-/// when the list changed.
+/// when the list changed. Expired entries are pruned after processing.
 pub fn add_server(games: &mut Vec<LanGame>, ping: &str, ip: &str) -> bool {
     let motd = parse_motd(ping);
     let Some(address) = parse_address(ping) else {
         return false;
     };
     let address = format!("{ip}:{address}");
-    if games.iter().any(|g| g.address == address) {
-        return false;
+    let now = Instant::now();
+    match games.iter_mut().find(|g| g.address == address) {
+        Some(game) => {
+            game.motd = motd;
+            game.last_seen = now;
+            false
+        }
+        None => {
+            games.push(LanGame::new(motd, address));
+            true
+        }
     }
-    games.push(LanGame { motd, address });
-    true
 }
 
 /// Announces one hosted world until dropped.
@@ -111,7 +120,21 @@ impl Drop for Pinger {
 pub struct LanGame {
     pub motd: String,
     pub address: String,
+    /// Monotonic instant of the most recent announcement for this address.
+    pub last_seen: Instant,
 }
+
+impl LanGame {
+    /// Create a fresh entry at the current instant.
+    pub fn new(motd: impl Into<String>, address: impl Into<String>) -> Self {
+        Self {
+            motd: motd.into(),
+            address: address.into(),
+            last_seen: Instant::now(),
+        }
+    }
+}
+
 type Games = Arc<Mutex<Vec<LanGame>>>;
 
 /// Listens for announcements until the last clone is dropped.
@@ -178,7 +201,29 @@ impl Scanner {
         *taken = games.len();
         found
     }
+    /// Remove entries whose most recent announcement is older than [`GAME_TTL`]
+    /// and clamp the handed-out counter so indices remain valid.
+    pub(crate) fn prune(&self) {
+        let removed = prune_expired(self.inner.games.lock().unwrap());
+        if removed == 0 {
+            return;
+        }
+        let mut taken = self.inner.taken.lock().unwrap();
+        if *taken >= removed {
+            *taken -= removed;
+        } else {
+            *taken = 0;
+        }
+    }
 }
+
+/// Drop entries that have not been seen within the ttl window.
+fn prune_expired(games: &mut Vec<LanGame>) -> usize {
+    let before = games.len();
+    games.retain(|g| g.last_seen.elapsed() < GAME_TTL);
+    before - games.len()
+}
+
 fn bind_listener() -> io::Result<UdpSocket> {
     let socket = UdpSocket::bind(("0.0.0.0", PORT))?;
     socket.join_multicast_v4(&GROUP, &Ipv4Addr::UNSPECIFIED)?;
@@ -186,6 +231,13 @@ fn bind_listener() -> io::Result<UdpSocket> {
     Ok(socket)
 }
 fn listen(socket: UdpSocket, games: Games, stop: Arc<AtomicBool>) {
+    let scanner = Scanner {
+        inner: Arc::new(ScanInner {
+            games: games.clone(),
+            stop: stop.clone(),
+            taken: Mutex::new(0),
+        }),
+    };
     let mut buf = [0u8; 1024];
     while !stop.load(Ordering::Relaxed) {
         let Ok((n, from)) = socket.recv_from(&mut buf) else {
@@ -193,6 +245,9 @@ fn listen(socket: UdpSocket, games: Games, stop: Arc<AtomicBool>) {
         };
         let text = String::from_utf8_lossy(&buf[..n]);
         add_server(&mut games.lock().unwrap(), &text, &from.ip().to_string());
+        // Expire stale announcements even when no new packets arrive; keep the
+        // list tight so an old row cannot be selected after the host restarts.
+        scanner.prune();
     }
 }
 
@@ -230,6 +285,49 @@ mod tests {
             "10.0.0.4",
         );
         assert_eq!(scanner.take_found()[0].1.motd, "C");
+    }
+
+    /// `add_server` refreshes an existing entry without returning true.
+    #[test]
+    fn known_address_refreshes_last_seen_and_motd() {
+        let mut games = Vec::new();
+        assert!(add_server(&mut games, &ping_string("A", 1), "10.0.0.2"));
+        let first = games[0].last_seen;
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(!add_server(&mut games, &ping_string("Updated", 1), "10.0.0.2"));
+        assert_eq!(games[0].motd, "Updated");
+        assert!(games[0].last_seen > first);
+    }
+
+    /// Expired entries are removed by `prune_expired`.
+    #[test]
+    fn prune_expired_removes_old_entries() {
+        use std::time::Instant;
+        let mut games = vec![
+            LanGame::new("old", "10.0.0.1:1"),
+            LanGame::new("fresh", "10.0.0.1:2"),
+        ];
+        // Backdate the first game so it expires immediately.
+        games[0].last_seen = Instant::now() - GAME_TTL - Duration::from_secs(1);
+        let removed = prune_expired(&mut games);
+        assert_eq!(removed, 1);
+        assert_eq!(games.len(), 1);
+        assert_eq!(games[0].address, "10.0.0.1:2");
+    }
+
+    /// Repeated announcements keep an entry alive past ttl.
+    #[test]
+    fn repeated_announcements_keep_entry_alive() {
+        let mut games = Vec::new();
+        add_server(&mut games, &ping_string("X", 1), "10.0.0.2");
+        // Advance logical time by repeatedly resetting last_seen just now.
+        for _ in 0..3 {
+            if let Some(game) = games.iter_mut().find(|g| g.address == "10.0.0.2:1") {
+                game.last_seen = Instant::now();
+            }
+            add_server(&mut games, &ping_string("X", 1), "10.0.0.2");
+        }
+        assert_eq!(prune_expired(&mut games), 0);
     }
 
     #[test]

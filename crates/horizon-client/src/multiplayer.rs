@@ -2217,10 +2217,10 @@ mod tests {
             selected: Some(0),
             pings: Arc::default(),
             icons: Arc::default(),
-            lan: Scanner::for_tests(vec![crate::lan::discovery::LanGame {
-                motd: "LAN".into(),
-                address: address.into(),
-            }]),
+            lan: Scanner::for_tests(vec![crate::lan::discovery::LanGame::new(
+                "LAN",
+                address,
+            )]),
             scroll: Default::default(),
             held: None,
         };
