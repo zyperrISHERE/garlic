@@ -204,7 +204,7 @@ impl Scanner {
     /// Remove entries whose most recent announcement is older than [`GAME_TTL`]
     /// and clamp the handed-out counter so indices remain valid.
     pub(crate) fn prune(&self) {
-        let removed = prune_expired(self.inner.games.lock().unwrap());
+        let removed = prune_expired(&mut self.inner.games.lock().unwrap());
         if removed == 0 {
             return;
         }
